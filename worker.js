@@ -254,40 +254,50 @@ async function editMessage(env, chatId, messageId, message) {
 // WIKIDATA API
 // ========================================
 
+
 async function getWikidataEntities(ids, props = "labels|descriptions|claims") {
   const unique = [...new Set(ids)].filter(Boolean);
 
   if (!unique.length) return {};
 
-  const url = new URL("https://www.wikidata.org/w/api.php");
+  const allEntities = {};
 
-  url.search = new URLSearchParams({
-    action: "wbgetentities",
-    ids: unique.join("|"),
-    props,
-    languages: "en|id",
-    format: "json"
-  }).toString();
+  // Wikidata membatasi maksimal 50 ID per request.
+  for (let i = 0; i < unique.length; i += 50) {
+    const chunk = unique.slice(i, i + 50);
 
-  const response = await fetch(url, {
-    headers: {
-      "User-Agent": "MoviesLoungeBot/1.0"
+    const url = new URL("https://www.wikidata.org/w/api.php");
+
+    url.search = new URLSearchParams({
+      action: "wbgetentities",
+      ids: chunk.join("|"),
+      props,
+      languages: "en|id",
+      format: "json"
+    }).toString();
+
+    const response = await fetch(url, {
+      headers: {
+        "User-Agent": "MoviesLoungeBot/1.0"
+      }
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `Wikidata Entity API failed: ${response.status}`
+      );
     }
-  });
 
-  if (!response.ok) {
-    throw new Error(
-      `Wikidata Entity API failed: ${response.status}`
-    );
+    const data = await response.json();
+
+    if (data.error) {
+      throw new Error(data.error.info || "Wikidata API error");
+    }
+
+    Object.assign(allEntities, data.entities || {});
   }
 
-  const data = await response.json();
-
-  if (data.error) {
-    throw new Error(data.error.info || "Wikidata API error");
-  }
-
-  return data.entities || {};
+  return allEntities;
 }
 
 function claimEntityIds(claims, property) {
