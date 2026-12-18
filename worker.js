@@ -9,27 +9,29 @@ async function telegram(env, method, payload) {
     }
   );
 
-  return response.json();
+  const result = await response.json();
+
+  if (!result.ok) {
+    console.error("Telegram API error:", result.description);
+  }
+
+  return result;
 }
 
 async function saveUser(env, user) {
   const telegramId = String(user.id);
-  const username = user.username || null;
-  const firstName = user.first_name || null;
 
-  const existing = await env.DB.prepare(
-    "SELECT id FROM users WHERE telegram_id = ?"
-  ).bind(telegramId).first();
-
-  if (existing) {
-    await env.DB.prepare(
-      "UPDATE users SET username = ?, first_name = ? WHERE telegram_id = ?"
-    ).bind(username, firstName, telegramId).run();
-  } else {
-    await env.DB.prepare(
-      "INSERT INTO users (telegram_id, username, first_name, language) VALUES (?, ?, ?, 'id')"
-    ).bind(telegramId, username, firstName).run();
-  }
+  await env.DB.prepare(`
+    INSERT INTO users (telegram_id, username, first_name, language)
+    VALUES (?, ?, ?, 'id')
+    ON CONFLICT(telegram_id) DO UPDATE SET
+      username = excluded.username,
+      first_name = excluded.first_name
+  `).bind(
+    telegramId,
+    user.username || null,
+    user.first_name || null
+  ).run();
 }
 
 async function getLanguage(env, telegramId) {
@@ -46,6 +48,50 @@ async function setLanguage(env, telegramId, language) {
   ).bind(language, String(telegramId)).run();
 }
 
+function categoryLabel(slug, name, language) {
+  if (language !== "en") {
+    const labels = {
+      "west": "🌎 West",
+      "west-film": "🎬 West Film",
+      "west-series": "📺 West Series",
+      "anime": "🎌 Anime",
+      "anime-series": "📺 Anime Series",
+      "anime-movie": "🎬 Anime Movie",
+      "chinese-drama": "🇨🇳 Chinese Drama",
+      "chinese-full-drama": "🎭 Full-Length Chinese Drama",
+      "chinese-short-drama": "📱 Short Chinese Drama",
+      "korea": "🇰🇷 Korea",
+      "korea-drama": "📺 Korea Drama",
+      "korea-movie": "🎬 Korea Movie",
+      "japan": "🇯🇵 Japan",
+      "japan-drama": "📺 Japan Drama",
+      "japan-movie": "🎬 Japan Movie"
+    };
+
+    return labels[slug] || name;
+  }
+
+  const labels = {
+    "west": "🌎 West",
+    "west-film": "🎬 West Film",
+    "west-series": "📺 West Series",
+    "anime": "🎌 Anime",
+    "anime-series": "📺 Anime Series",
+    "anime-movie": "🎬 Anime Movie",
+    "chinese-drama": "🇨🇳 Chinese Drama",
+    "chinese-full-drama": "🎭 Full-Length Chinese Drama",
+    "chinese-short-drama": "📱 Short Chinese Drama",
+    "korea": "🇰🇷 Korea",
+    "korea-drama": "📺 Korea Drama",
+    "korea-movie": "🎬 Korea Movie",
+    "japan": "🇯🇵 Japan",
+    "japan-drama": "📺 Japan Drama",
+    "japan-movie": "🎬 Japan Movie"
+  };
+
+  return labels[slug] || name;
+}
+
 function languageMenu() {
   return {
     text:
@@ -56,8 +102,14 @@ function languageMenu() {
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "🇮🇩 Bahasa Indonesia", callback_data: "lang:id" },
-          { text: "🇬🇧 English", callback_data: "lang:en" }
+          {
+            text: "🇮🇩 Bahasa Indonesia",
+            callback_data: "lang:id"
+          },
+          {
+            text: "🇬🇧 English",
+            callback_data: "lang:en"
+          }
         ]
       ]
     }
@@ -65,73 +117,140 @@ function languageMenu() {
 }
 
 function mainMenu(language) {
-  const english = language === "en";
+  const en = language === "en";
 
   return {
-    text: english
+    text: en
       ? "🎬 MOVIES\n\nWelcome! What would you like to do?"
       : "🎬 MOVIES\n\nSelamat datang! Mau melakukan apa?",
     reply_markup: {
       inline_keyboard: [
+        [{
+          text: en ? "🎬 Explore Movies" : "🎬 Jelajahi Film",
+          callback_data: "menu:movies"
+        }],
         [
           {
-            text: english ? "🎬 Movies" : "🎬 Jelajahi Film",
-            callback_data: "menu:movies"
-          }
-        ],
-        [
-          {
-            text: english ? "🔍 Search" : "🔍 Cari Film",
+            text: en ? "🔍 Search" : "🔍 Cari Film",
             callback_data: "menu:search"
           },
           {
-            text: english ? "❤️ Favorites" : "❤️ Favorit",
+            text: en ? "❤️ Favorites" : "❤️ Favorit",
             callback_data: "menu:favorites"
           }
         ],
-        [
-          {
-            text: english ? "⚙️ Settings" : "⚙️ Pengaturan",
-            callback_data: "menu:settings"
-          }
-        ]
+        [{
+          text: en ? "⚙️ Settings" : "⚙️ Pengaturan",
+          callback_data: "menu:settings"
+        }]
       ]
     }
   };
 }
 
-function categoryMenu(language) {
-  const english = language === "en";
+async function categoryMenu(env, language) {
+  const en = language === "en";
+
+  const result = await env.DB.prepare(
+    `SELECT id, name, slug
+     FROM categories
+     WHERE parent_id IS NULL
+     ORDER BY sort_order, id`
+  ).all();
+
+  const keyboard = result.results.map(category => [{
+    text: categoryLabel(category.slug, category.name, language),
+    callback_data: `cat:${category.id}`
+  }]);
+
+  keyboard.push([{
+    text: en ? "⬅️ Back" : "⬅️ Kembali",
+    callback_data: "menu:home"
+  }]);
 
   return {
-    text: english
-      ? "🎬 Choose a category:"
-      : "🎬 Pilih kategori:",
+    text: en ? "🎬 Choose a category:" : "🎬 Pilih kategori:",
+    reply_markup: {
+      inline_keyboard: keyboard
+    }
+  };
+}
+
+async function subcategoryMenu(env, categoryId, language) {
+  const en = language === "en";
+
+  const parent = await env.DB.prepare(
+    "SELECT id, name, slug FROM categories WHERE id = ? AND parent_id IS NULL"
+  ).bind(categoryId).first();
+
+  if (!parent) {
+    return categoryMenu(env, language);
+  }
+
+  const result = await env.DB.prepare(
+    `SELECT id, name, slug
+     FROM categories
+     WHERE parent_id = ?
+     ORDER BY sort_order, id`
+  ).bind(categoryId).all();
+
+  const keyboard = result.results.map(category => [{
+    text: categoryLabel(category.slug, category.name, language),
+    callback_data: `sub:${category.id}`
+  }]);
+
+  keyboard.push([{
+    text: en ? "⬅️ Categories" : "⬅️ Kategori",
+    callback_data: "menu:movies"
+  }]);
+
+  return {
+    text: categoryLabel(parent.slug, parent.name, language),
+    reply_markup: {
+      inline_keyboard: keyboard
+    }
+  };
+}
+
+async function subcategoryPage(env, subcategoryId, language) {
+  const en = language === "en";
+
+  const category = await env.DB.prepare(
+    `SELECT id, name, slug, parent_id
+     FROM categories
+     WHERE id = ? AND parent_id IS NOT NULL`
+  ).bind(subcategoryId).first();
+
+  if (!category) {
+    return categoryMenu(env, language);
+  }
+
+  const parent = await env.DB.prepare(
+    "SELECT id FROM categories WHERE id = ?"
+  ).bind(category.parent_id).first();
+
+  return {
+    text:
+      `${categoryLabel(category.slug, category.name, language)}\n\n` +
+      (en
+        ? "No titles available yet. The catalog will appear here when connected."
+        : "Belum ada judul tersedia. Katalog akan muncul di sini setelah dihubungkan."),
     reply_markup: {
       inline_keyboard: [
-        [
-          { text: "🌎 West", callback_data: "cat:west" },
-          { text: "🎌 Anime", callback_data: "cat:anime" }
-        ],
-        [
-          { text: "🇨🇳 Chinese Drama", callback_data: "cat:china" }
-        ],
-        [
-          { text: "🇰🇷 Korea", callback_data: "cat:korea" },
-          { text: "🇯🇵 Japan", callback_data: "cat:japan" }
-        ],
-        [
-          {
-            text: english ? "⬅️ Back" : "⬅️ Kembali",
-            callback_data: "menu:home"
-          }
-        ]
+        [{
+          text: en ? "⬅️ Back" : "⬅️ Kembali",
+          callback_data: `cat:${parent.id}`
+        }],
+        [{
+          text: en ? "🏠 Main Menu" : "🏠 Menu Utama",
+          callback_data: "menu:home"
+        }]
       ]
     }
   };
 }
 
-async function showMessage(env, chatId, message) {
+async function sendMessage(env, chatId, message) {
   return telegram(env, "sendMessage", {
     chat_id: chatId,
     text: message.text,
@@ -159,11 +278,11 @@ async function handleUpdate(request, env) {
 
   const update = await request.json();
 
-  // Pesan biasa
+  // Handle normal messages
   if (update.message) {
     const message = update.message;
-    const chatId = message.chat.id;
     const user = message.from;
+    const chatId = message.chat.id;
     const text = message.text || "";
 
     if (!user) return new Response("OK");
@@ -171,18 +290,18 @@ async function handleUpdate(request, env) {
     await saveUser(env, user);
 
     if (text === "/start") {
-      await showMessage(env, chatId, languageMenu());
+      await sendMessage(env, chatId, languageMenu());
+      return new Response("OK");
+    }
+
+    if (text === "/language") {
+      await sendMessage(env, chatId, languageMenu());
       return new Response("OK");
     }
 
     const language = await getLanguage(env, user.id);
 
-    if (text === "/language") {
-      await showMessage(env, chatId, languageMenu());
-      return new Response("OK");
-    }
-
-    await showMessage(env, chatId, {
+    await sendMessage(env, chatId, {
       text: language === "en"
         ? "Please use the menu below to explore Movies."
         : "Silakan gunakan menu di bawah untuk menjelajahi Movies.",
@@ -192,7 +311,7 @@ async function handleUpdate(request, env) {
     return new Response("OK");
   }
 
-  // Tombol interaktif
+  // Handle button clicks
   if (update.callback_query) {
     const callback = update.callback_query;
     const data = callback.data || "";
@@ -215,86 +334,104 @@ async function handleUpdate(request, env) {
       await setLanguage(env, userId, language);
 
       await editMessage(
-        env,
-        chatId,
-        messageId,
-        mainMenu(language)
+        env, chatId, messageId, mainMenu(language)
       );
 
       return new Response("OK");
     }
 
     const language = await getLanguage(env, userId);
-    const english = language === "en";
+    const en = language === "en";
 
     if (data === "menu:home") {
       await editMessage(
         env, chatId, messageId, mainMenu(language)
       );
+
     } else if (data === "menu:movies") {
       await editMessage(
-        env, chatId, messageId, categoryMenu(language)
+        env,
+        chatId,
+        messageId,
+        await categoryMenu(env, language)
       );
+
+    } else if (data.startsWith("cat:")) {
+      const categoryId = Number(data.split(":")[1]);
+
+      if (!Number.isInteger(categoryId)) {
+        return new Response("OK");
+      }
+
+      await editMessage(
+        env,
+        chatId,
+        messageId,
+        await subcategoryMenu(env, categoryId, language)
+      );
+
+    } else if (data.startsWith("sub:")) {
+      const subcategoryId = Number(data.split(":")[1]);
+
+      if (!Number.isInteger(subcategoryId)) {
+        return new Response("OK");
+      }
+
+      await editMessage(
+        env,
+        chatId,
+        messageId,
+        await subcategoryPage(env, subcategoryId, language)
+      );
+
     } else if (data === "menu:settings") {
       await editMessage(env, chatId, messageId, {
-        text: english
+        text: en
           ? "⚙️ Settings\n\nChoose your language:"
           : "⚙️ Pengaturan\n\nPilih bahasa:",
         reply_markup: {
           inline_keyboard: [
             [
-              { text: "🇮🇩 Bahasa Indonesia", callback_data: "lang:id" },
-              { text: "🇬🇧 English", callback_data: "lang:en" }
-            ],
-            [
               {
-                text: english ? "⬅️ Back" : "⬅️ Kembali",
-                callback_data: "menu:home"
+                text: "🇮🇩 Bahasa Indonesia",
+                callback_data: "lang:id"
+              },
+              {
+                text: "🇬🇧 English",
+                callback_data: "lang:en"
               }
-            ]
+            ],
+            [{
+              text: en ? "⬅️ Back" : "⬅️ Kembali",
+              callback_data: "menu:home"
+            }]
           ]
         }
       });
+
     } else if (data === "menu:search") {
       await editMessage(env, chatId, messageId, {
-        text: english
-          ? "🔍 Search\n\nMovie search will be available soon."
-          : "🔍 Pencarian\n\nFitur pencarian film akan segera tersedia.",
+        text: en
+          ? "🔍 Search\n\nSearch feature will be available soon."
+          : "🔍 Pencarian\n\nFitur pencarian akan segera tersedia.",
         reply_markup: {
-          inline_keyboard: [[
-            {
-              text: english ? "⬅️ Back" : "⬅️ Kembali",
-              callback_data: "menu:home"
-            }
-          ]]
+          inline_keyboard: [[{
+            text: en ? "⬅️ Back" : "⬅️ Kembali",
+            callback_data: "menu:home"
+          }]]
         }
       });
+
     } else if (data === "menu:favorites") {
       await editMessage(env, chatId, messageId, {
-        text: english
-          ? "❤️ Your favorites will appear here."
+        text: en
+          ? "❤️ Your favorite titles will appear here."
           : "❤️ Daftar film favoritmu akan muncul di sini.",
         reply_markup: {
-          inline_keyboard: [[
-            {
-              text: english ? "⬅️ Back" : "⬅️ Kembali",
-              callback_data: "menu:home"
-            }
-          ]]
-        }
-      });
-    } else if (data.startsWith("cat:")) {
-      await editMessage(env, chatId, messageId, {
-        text: english
-          ? "🎬 This category is being prepared. The catalog will be connected soon."
-          : "🎬 Kategori ini sedang disiapkan. Katalog akan segera dihubungkan.",
-        reply_markup: {
-          inline_keyboard: [[
-            {
-              text: english ? "⬅️ Categories" : "⬅️ Kategori",
-              callback_data: "menu:movies"
-            }
-          ]]
+          inline_keyboard: [[{
+            text: en ? "⬅️ Back" : "⬅️ Kembali",
+            callback_data: "menu:home"
+          }]]
         }
       });
     }
@@ -313,7 +450,7 @@ export default {
       return new Response("Movies Bot is running!");
     }
 
-    // One-time webhook setup
+    // Webhook setup
     if (url.pathname === "/setup-webhook") {
       if (request.method !== "GET") {
         return new Response("Method not allowed", { status: 405 });
@@ -341,6 +478,7 @@ export default {
       return Response.json(await response.json());
     }
 
+    // Telegram webhook
     if (url.pathname === "/webhook") {
       if (request.method !== "POST") {
         return new Response("Method not allowed", { status: 405 });
@@ -349,6 +487,7 @@ export default {
       try {
         return await handleUpdate(request, env);
       } catch (error) {
+        console.error("Webhook error:", error);
         return new Response("Internal server error", { status: 500 });
       }
     }
@@ -356,4 +495,4 @@ export default {
     return new Response("Not found", { status: 404 });
   }
 };
-                                       
+    
