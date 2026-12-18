@@ -637,6 +637,57 @@ async function bulkImportWestFilm(env, offset = 0) {
   };
 }
 
+
+async function fixWestFilmTitles(env) {
+  const filmTitles = {
+    Q25188: "Inception",
+    Q83495: "The Matrix",
+    Q44578: "Titanic",
+    Q24871: "Avatar",
+    Q163872: "The Dark Knight",
+    Q104123: "Pulp Fiction",
+    Q134773: "Forrest Gump",
+    Q47703: "The Godfather",
+    Q13417189: "Interstellar",
+    Q483941: "Schindler's List"
+  };
+
+  let updated = 0;
+  let skipped = 0;
+  const results = [];
+
+  for (const [entityId, title] of Object.entries(filmTitles)) {
+    const result = await env.DB.prepare(`
+      UPDATE titles
+      SET title = ?
+      WHERE id = (
+        SELECT title_id
+        FROM external_ids
+        WHERE provider = 'wikidata'
+          AND external_id = ?
+        LIMIT 1
+      )
+    `).bind(title, entityId).run();
+
+    if (result.meta?.changes > 0) {
+      updated++;
+      results.push({ entityId, title, status: "updated" });
+    } else {
+      skipped++;
+      results.push({ entityId, title, status: "not_found" });
+    }
+  }
+
+  return {
+    success: true,
+    category: "West Film",
+    updated,
+    skipped,
+    results,
+    rightsStatus: "pending"
+  };
+}
+
 // ========================================
 // ADMIN PAGE
 // ========================================
@@ -719,6 +770,13 @@ pre {
   <button onclick="runAction('bulk')">
     Start Bulk Import
   </button>
+  <div class="card">
+  <h3>🛠 Fix West Film Titles</h3>
+  <p>Perbaiki nama film yang masih tampil sebagai kode QID.</p>
+  <button onclick="runAction('fix-titles')">
+    Fix West Film Titles
+  </button>
+</div>
 </div>
 
 <pre id="result">Menunggu proses...</pre>
@@ -736,7 +794,9 @@ async function runAction(action) {
   output.textContent = "Sedang memproses...";
 
   const endpoint = action === "bulk"
-    ? "/admin/bulk-west"
+  ? "/admin/bulk-west"
+  : action === "fix-titles"
+    ? "/admin/fix-west-titles"
     : "/admin/import-inception";
 
   const body = action === "bulk"
@@ -1014,6 +1074,37 @@ export default {
       return new Response("Method not allowed", { status: 405 });
     }
 
+    
+if (url.pathname === "/admin/fix-west-titles") {
+  if (request.method !== "POST") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+
+  const adminSecret = request.headers.get("x-admin-secret");
+
+  if (!adminSecret || adminSecret !== env.WEBHOOK_SETUP_SECRET) {
+    return Response.json(
+      { success: false, error: "Unauthorized" },
+      { status: 401 }
+    );
+  }
+
+  try {
+    const result = await fixWestFilmTitles(env);
+
+    return Response.json(result, {
+      headers: { "Cache-Control": "no-store" }
+    });
+  } catch (error) {
+    console.error("Fix West Film Titles:", error);
+
+    return Response.json({
+      success: false,
+      error: error.message || "Fix failed"
+    }, { status: 500 });
+  }
+}
+    
     if (url.pathname === "/admin/bulk-west") {
       if (request.method !== "POST") {
         return new Response("Method not allowed", { status: 405 });
