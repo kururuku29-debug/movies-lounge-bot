@@ -808,4 +808,27 @@ export default {
           return Response.json({
             success: false,
             error: error.message || "Import failed"
-         
+                   }, { status: 500 });
+        }
+      }
+
+      return new Response("Method not allowed", { status: 405 });
+    }
+
+    // Telegram webhook
+    if (url.pathname === "/webhook") {
+      if (request.method !== "POST") {
+        return new Response("Method not allowed", { status: 405 });
+      }
+
+      try {
+        return await handleUpdate(request, env);
+      } catch (error) {
+        console.error("Webhook error:", error);
+        return new Response("Internal server error", { status: 500 });
+      }
+    }
+
+    return new Response("Not found", { status: 404 });
+  }
+};
