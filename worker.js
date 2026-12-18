@@ -472,16 +472,16 @@ async function importInception(env) {
 // ========================================
 
 const WEST_FILM_IDS = [
-  "Q25188",
-  "Q83495",
-  "Q44578",
-  "Q24871",
-  "Q163872",
-  "Q2513",
-  "Q157443",
-  "Q134773",
-  "Q47703",
-  "Q104123"
+  "Q25188",    // Inception
+  "Q83495",    // The Matrix
+  "Q44578",    // Titanic
+  "Q24871",    // Avatar
+  "Q163872",   // The Dark Knight
+  "Q104123",   // Pulp Fiction
+  "Q134773",   // Forrest Gump
+  "Q47703",    // The Godfather
+  "Q13417189", // Interstellar
+  "Q483941"    // Schindler's List
 ];
 
 async function bulkImportWestFilm(env, offset = 0) {
