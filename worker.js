@@ -1,26 +1,196 @@
 
-async function telegram(env, method, payload) {
+/*
+========================================================
+ MOVIES LOUNGE BOT
+ Cloudflare Workers + D1 + Telegram
+========================================================
+
+Required Worker Secrets:
+- TELEGRAM_BOT_TOKEN
+- TELEGRAM_WEBHOOK_SECRET
+- ADMIN_SECRET
+
+D1 binding:
+- DB
+
+Cron:
+- 0 * * * *
+
+========================================================
+*/
+
+// ======================================================
+// 1. GENERAL HELPERS
+// ======================================================
+
+const APP_NAME = "Movies";
+
+const CATEGORY_LABELS = {
+  "west": { id: "Film Barat", en: "Western" },
+  "west-film": { id: "Film Barat", en: "Western Movies" },
+  "west-series": { id: "Serial Barat", en: "Western Series" },
+
+  "anime": { id: "Anime", en: "Anime" },
+  "anime-series": { id: "Anime Series", en: "Anime Series" },
+  "anime-movie": { id: "Film Anime", en: "Anime Movies" },
+
+  "chinese-drama": { id: "Drama China", en: "Chinese Drama" },
+  "full-chinese-drama": {
+    id: "Drama China Full-Length",
+    en: "Full-Length Chinese Drama"
+  },
+  "chinese-short-drama": {
+    id: "Drama China Short",
+    en: "Short Chinese Drama"
+  },
+
+  "korea": { id: "Korea", en: "Korea" },
+  "korea-drama": { id: "Drama Korea", en: "Korean Drama" },
+  "korea-movie": { id: "Film Korea", en: "Korean Movies" },
+
+  "japan": { id: "Jepang", en: "Japan" },
+  "japan-drama": { id: "Drama Jepang", en: "Japanese Drama" },
+  "japan-movie": { id: "Film Jepang", en: "Japanese Movies" }
+};
+
+const CATEGORY_CONFIGS = [
+  { slug: "west-film", kind: "movie", ids: ["Q25188"] },
+  { slug: "west-series", kind: "series", ids: [] },
+  { slug: "anime-series", kind: "series", ids: [] },
+  { slug: "anime-movie", kind: "movie", ids: [] },
+  { slug: "full-chinese-drama", kind: "series", ids: [] },
+  { slug: "chinese-short-drama", kind: "series", ids: [] },
+  { slug: "korea-drama", kind: "series", ids: [] },
+  { slug: "korea-movie", kind: "movie", ids: [] },
+  { slug: "japan-drama", kind: "series", ids: [] },
+  { slug: "japan-movie", kind: "movie", ids: [] }
+];
+
+const TVMAZE_CONFIGS = [
+  { slug: "west-series", ids: [] },
+  { slug: "full-chinese-drama", ids: [] },
+  { slug: "chinese-short-drama", ids: [] },
+  { slug: "korea-drama", ids: [] },
+  { slug: "japan-drama", ids: [] }
+];
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
+function html(content) {
+  return new Response(content, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
+function escapeHtml(value = "") {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
+function categoryLabel(slug, language = "id") {
+  return CATEGORY_LABELS[slug]?.[language] || slug;
+}
+
+function telegramKeyboard(rows) {
+  return { inline_keyboard: rows };
+}
+
+// ======================================================
+// 2. TELEGRAM API
+// ======================================================
+
+async function telegram(env, method, payload = {}) {
+  if (!env.TELEGRAM_BOT_TOKEN) {
+    throw new Error("TELEGRAM_BOT_TOKEN is missing.");
+  }
+
   const response = await fetch(
-    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
+    "https://api.telegram.org/bot" +
+    env.TELEGRAM_BOT_TOKEN +
+    "/" + method,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json"
+      },
       body: JSON.stringify(payload)
     }
   );
 
   const result = await response.json();
-  if (!result.ok) console.error("Telegram:", result.description);
+
+  if (!response.ok || !result.ok) {
+    throw new Error(
+      result.description || "Telegram API request failed."
+    );
+  }
+
   return result;
 }
 
-// ========================================
-// USER & LANGUAGE
-// ========================================
+async function sendMessage(env, chatId, text, keyboard = null) {
+  const payload = {
+    chat_id: chatId,
+    text,
+    parse_mode: "HTML"
+  };
+
+  if (keyboard) payload.reply_markup = keyboard;
+
+  return telegram(env, "sendMessage", payload);
+}
+
+async function editMessage(env, chatId, messageId, text, keyboard = null) {
+  const payload = {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    parse_mode: "HTML"
+  };
+
+  if (keyboard) payload.reply_markup = keyboard;
+
+  return telegram(env, "editMessageText", payload);
+}
+
+async function answerCallback(env, callbackId, text = "") {
+  return telegram(env, "answerCallbackQuery", {
+    callback_query_id: callbackId,
+    text
+  });
+}
+
+// ======================================================
+// 3. USER AND LANGUAGE
+// ======================================================
+
+// Assumes users has:
+// telegram_id, username, first_name, language
+// and telegram_id is UNIQUE.
 
 async function saveUser(env, user) {
   await env.DB.prepare(`
-    INSERT INTO users (telegram_id, username, first_name, language)
+    INSERT INTO users (
+      telegram_id,
+      username,
+      first_name,
+      language
+    )
     VALUES (?, ?, ?, 'id')
     ON CONFLICT(telegram_id) DO UPDATE SET
       username = excluded.username,
@@ -32,366 +202,452 @@ async function saveUser(env, user) {
   ).run();
 }
 
-async function getLanguage(env, id) {
-  const user = await env.DB.prepare(
-    "SELECT language FROM users WHERE telegram_id = ?"
-  ).bind(String(id)).first();
+async function getLanguage(env, userId) {
+  const row = await env.DB.prepare(`
+    SELECT language
+    FROM users
+    WHERE telegram_id = ?
+    LIMIT 1
+  `).bind(String(userId)).first();
 
-  return user?.language === "en" ? "en" : "id";
+  return row?.language === "en" ? "en" : "id";
 }
 
-async function setLanguage(env, id, language) {
-  await env.DB.prepare(
-    "UPDATE users SET language = ? WHERE telegram_id = ?"
-  ).bind(language, String(id)).run();
+async function setLanguage(env, userId, language) {
+  await env.DB.prepare(`
+    UPDATE users
+    SET language = ?
+    WHERE telegram_id = ?
+  `).bind(language, String(userId)).run();
 }
 
-// ========================================
-// CATEGORY
-// ========================================
+// ======================================================
+// 4. CATEGORY DATABASE
+// ======================================================
 
-function categoryLabel(slug, name) {
-  const labels = {
-    west: "🌎 West",
-    "west-film": "🎬 West Film",
-    "west-series": "📺 West Series",
-    anime: "🎌 Anime",
-    "anime-series": "📺 Anime Series",
-    "anime-movie": "🎬 Anime Movie",
-    "chinese-drama": "🇨🇳 Chinese Drama",
-    "full-chinese-drama": "🎭 Full-Length Chinese Drama",
-    "chinese-short-drama": "📱 Short Chinese Drama",
-    korea: "🇰🇷 Korea",
-    "korea-drama": "📺 Korea Drama",
-    "korea-movie": "🎬 Korea Movie",
-    japan: "🇯🇵 Japan",
-    "japan-drama": "📺 Japan Drama",
-    "japan-movie": "🎬 Japan Movie"
-  };
+async function getCategories(env, parentId = null) {
+  if (parentId === null) {
+    const result = await env.DB.prepare(`
+      SELECT id, name, slug, parent_id
+      FROM categories
+      WHERE parent_id IS NULL
+      ORDER BY sort_order ASC, id ASC
+    `).all();
 
-  return labels[slug] || name;
-}
-
-function languageMenu() {
-  return {
-    text:
-      "🎬 Welcome to Movies!\n" +
-      "Selamat datang di Movies!\n\n" +
-      "Please select your language.\n" +
-      "Silakan pilih bahasa:",
-    reply_markup: {
-      inline_keyboard: [[
-        { text: "🇮🇩 Bahasa Indonesia", callback_data: "lang:id" },
-        { text: "🇬🇧 English", callback_data: "lang:en" }
-      ]]
-    }
-  };
-}
-
-function mainMenu(language) {
-  const en = language === "en";
-
-  return {
-    text: en
-      ? "🎬 MOVIES\n\nWelcome! What would you like to do?"
-      : "🎬 MOVIES\n\nSelamat datang! Mau melakukan apa?",
-    reply_markup: {
-      inline_keyboard: [
-        [{
-          text: en ? "🎬 Explore Movies" : "🎬 Jelajahi Film",
-          callback_data: "menu:movies"
-        }],
-        [
-          {
-            text: en ? "🔍 Search" : "🔍 Cari Film",
-            callback_data: "menu:search"
-          },
-          {
-            text: en ? "❤️ Favorites" : "❤️ Favorit",
-            callback_data: "menu:favorites"
-          }
-        ],
-        [{
-          text: en ? "⚙️ Settings" : "⚙️ Pengaturan",
-          callback_data: "menu:settings"
-        }]
-      ]
-    }
-  };
-}
-
-async function categoryMenu(env, language) {
-  const en = language === "en";
+    return result.results || [];
+  }
 
   const result = await env.DB.prepare(`
-    SELECT id, name, slug
-    FROM categories
-    WHERE parent_id IS NULL
-    ORDER BY sort_order, id
-  `).all();
-
-  const keyboard = result.results.map(c => [{
-    text: categoryLabel(c.slug, c.name),
-    callback_data: `cat:${c.id}`
-  }]);
-
-  keyboard.push([{
-    text: en ? "⬅️ Back" : "⬅️ Kembali",
-    callback_data: "menu:home"
-  }]);
-
-  return {
-    text: en ? "🎬 Choose a category:" : "🎬 Pilih kategori:",
-    reply_markup: { inline_keyboard: keyboard }
-  };
-}
-
-async function subcategoryMenu(env, categoryId, language) {
-  const en = language === "en";
-
-  const parent = await env.DB.prepare(`
-    SELECT id, name, slug
-    FROM categories
-    WHERE id = ? AND parent_id IS NULL
-  `).bind(categoryId).first();
-
-  if (!parent) return categoryMenu(env, language);
-
-  const result = await env.DB.prepare(`
-    SELECT id, name, slug
-    FROM categories
-    WHERE parent_id = ?
-    ORDER BY sort_order, id
-  `).bind(categoryId).all();
-
-  const keyboard = result.results.map(c => [{
-    text: categoryLabel(c.slug, c.name),
-    callback_data: `sub:${c.id}`
-  }]);
-
-  keyboard.push([{
-    text: en ? "⬅️ Categories" : "⬅️ Kategori",
-    callback_data: "menu:movies"
-  }]);
-
-  return {
-    text: categoryLabel(parent.slug, parent.name),
-    reply_markup: { inline_keyboard: keyboard }
-  };
-}
-
-async function subcategoryPage(env, subcategoryId, language) {
-  const en = language === "en";
-
-  const category = await env.DB.prepare(`
     SELECT id, name, slug, parent_id
     FROM categories
-    WHERE id = ? AND parent_id IS NOT NULL
-  `).bind(subcategoryId).first();
+    WHERE parent_id = ?
+    ORDER BY sort_order ASC, id ASC
+  `).bind(parentId).all();
 
-  if (!category) return categoryMenu(env, language);
-
-  const titles = await env.DB.prepare(`
-    SELECT title, release_year
-    FROM titles
-    WHERE category_id = ?
-      AND status = 'active'
-    ORDER BY release_year DESC, title
-    LIMIT 10
-  `).bind(subcategoryId).all();
-
-  let text = categoryLabel(category.slug, category.name);
-
-  if (titles.results.length) {
-    text += "\n\n" + titles.results.map(t =>
-      `🎬 ${t.title}${t.release_year ? ` (${t.release_year})` : ""}`
-    ).join("\n");
-  } else {
-    text += "\n\n" + (en
-      ? "No titles available yet."
-      : "Belum ada judul tersedia.");
-  }
-
-  return {
-    text,
-    reply_markup: {
-      inline_keyboard: [
-        [{
-          text: en ? "⬅️ Back" : "⬅️ Kembali",
-          callback_data: `cat:${category.parent_id}`
-        }],
-        [{
-          text: en ? "🏠 Main Menu" : "🏠 Menu Utama",
-          callback_data: "menu:home"
-        }]
-      ]
-    }
-  };
+  return result.results || [];
 }
 
-// ========================================
-// TELEGRAM MESSAGES
-// ========================================
-
-async function sendMessage(env, chatId, message) {
-  return telegram(env, "sendMessage", {
-    chat_id: chatId,
-    text: message.text,
-    reply_markup: message.reply_markup
-  });
-}
-
-async function editMessage(env, chatId, messageId, message) {
-  return telegram(env, "editMessageText", {
-    chat_id: chatId,
-    message_id: messageId,
-    text: message.text,
-    reply_markup: message.reply_markup
-  });
-}
-
-// ========================================
-// WIKIDATA API
-// ========================================
-
-
-async function getWikidataEntities(ids, props = "labels|descriptions|claims") {
-  const unique = [...new Set(ids)].filter(Boolean);
-
-  if (!unique.length) return {};
-
-  const allEntities = {};
-
-  // Wikidata membatasi maksimal 50 ID per request.
-  for (let i = 0; i < unique.length; i += 50) {
-    const chunk = unique.slice(i, i + 50);
-
-    const url = new URL("https://www.wikidata.org/w/api.php");
-
-    url.search = new URLSearchParams({
-      action: "wbgetentities",
-      ids: chunk.join("|"),
-      props,
-      languages: "en|id",
-      format: "json"
-    }).toString();
-
-    const response = await fetch(url, {
-      headers: {
-        "User-Agent": "MoviesLoungeBot/1.0"
-      }
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `Wikidata Entity API failed: ${response.status}`
-      );
-    }
-
-    const data = await response.json();
-
-    if (data.error) {
-      throw new Error(data.error.info || "Wikidata API error");
-    }
-
-    Object.assign(allEntities, data.entities || {});
-  }
-
-  return allEntities;
-}
-
-function claimEntityIds(claims, property) {
-  return (claims?.[property] || [])
-    .map(item => item.mainsnak?.datavalue?.value?.id)
-    .filter(Boolean);
-}
-
-function wikidataYear(claims) {
-  for (const item of claims?.P577 || []) {
-    const value = item.mainsnak?.datavalue?.value?.time;
-    const match = value?.match(/^[+-](\d{4})/);
-
-    if (match) return Number(match[1]);
-  }
-
-  return null;
+async function getCategoryById(env, id) {
+  return env.DB.prepare(`
+    SELECT id, name, slug, parent_id
+    FROM categories
+    WHERE id = ?
+    LIMIT 1
+  `).bind(id).first();
 }
 
 async function getCategoryId(env, slug) {
-  const category = await env.DB.prepare(`
-    SELECT id FROM categories
+  const row = await env.DB.prepare(`
+    SELECT id
+    FROM categories
     WHERE slug = ?
     LIMIT 1
   `).bind(slug).first();
 
-  if (!category) {
-    throw new Error(`Category not found: ${slug}`);
-  }
-
-  return category.id;
+  return row?.id || null;
 }
 
-// ========================================
-// SAVE WIKIDATA TITLE
-// ========================================
+// ======================================================
+// 5. TELEGRAM MENUS
+// ======================================================
 
-async function saveWikidataTitle(env, item) {
-  const existing = await env.DB.prepare(`
-    SELECT title_id
-    FROM external_ids
-    WHERE provider = 'wikidata'
-      AND external_id = ?
-  `).bind(item.entityId).first();
+async function showMainMenu(env, chatId, userId, messageId = null) {
+  const lang = await getLanguage(env, userId);
 
-  if (existing) {
-    return {
-      imported: false,
-      titleId: existing.title_id
-    };
+  const rows = [
+    [{
+      text: lang === "en" ? "🎬 Browse Catalog" : "🎬 Jelajahi Katalog",
+      callback_data: "categories"
+    }],
+    [{
+      text: lang === "en" ? "🔎 Search" : "🔎 Cari Film",
+      callback_data: "search"
+    }],
+    [{
+      text: lang === "en" ? "❤️ Favorites" : "❤️ Favorit",
+      callback_data: "favorites"
+    }, {
+      text: lang === "en" ? "▶️ Continue Watching" : "▶️ Lanjut Menonton",
+      callback_data: "continue"
+    }],
+    [{
+      text: lang === "en" ? "🌐 Language" : "🌐 Bahasa",
+      callback_data: "language"
+    }]
+  ];
+
+  const text = lang === "en"
+    ? "🎬 <b>Welcome to Movies!</b>\n\nExplore our movie and series catalog."
+    : "🎬 <b>Selamat datang di Movies!</b>\n\nJelajahi katalog film dan series kami.";
+
+  const keyboard = telegramKeyboard(rows);
+
+  if (messageId) {
+    return editMessage(env, chatId, messageId, text, keyboard);
   }
 
-  const sourceUrl =
-    `https://www.wikidata.org/wiki/${item.entityId}`;
+  return sendMessage(env, chatId, text, keyboard);
+}
 
-  const inserted = await env.DB.prepare(`
-    INSERT INTO titles (
+async function showLanguageMenu(env, chatId, userId, messageId = null) {
+  const lang = await getLanguage(env, userId);
+
+  const keyboard = telegramKeyboard([
+    [{ text: "🇮🇩 Bahasa Indonesia", callback_data: "setlang:id" }],
+    [{ text: "🇬🇧 English", callback_data: "setlang:en" }],
+    [{
+      text: lang === "en" ? "🏠 Home" : "🏠 Menu Utama",
+      callback_data: "home"
+    }]
+  ]);
+
+  const text = lang === "en"
+    ? "🌐 <b>Select your language</b>"
+    : "🌐 <b>Pilih bahasa kamu</b>";
+
+  if (messageId) {
+    return editMessage(env, chatId, messageId, text, keyboard);
+  }
+
+  return sendMessage(env, chatId, text, keyboard);
+}
+
+async function showCategories(env, chatId, userId, messageId = null) {
+  const lang = await getLanguage(env, userId);
+  const categories = await getCategories(env, null);
+
+  const rows = categories.map(category => [{
+    text: categoryLabel(category.slug, lang),
+    callback_data: "parent:" + category.id
+  }]);
+
+  rows.push([{
+    text: lang === "en" ? "🏠 Home" : "🏠 Menu Utama",
+    callback_data: "home"
+  }]);
+
+  const text = lang === "en"
+    ? "🎬 <b>Categories</b>\n\nChoose a category."
+    : "🎬 <b>Kategori</b>\n\nPilih kategori.";
+
+  const keyboard = telegramKeyboard(rows);
+
+  if (messageId) {
+    return editMessage(env, chatId, messageId, text, keyboard);
+  }
+
+  return sendMessage(env, chatId, text, keyboard);
+}
+
+async function showSubcategories(env, chatId, userId, parentId, messageId) {
+  const lang = await getLanguage(env, userId);
+  const parent = await getCategoryById(env, parentId);
+
+  if (!parent) {
+    return sendMessage(env, chatId, "Kategori tidak ditemukan.");
+  }
+
+  const categories = await getCategories(env, parentId);
+
+  const rows = categories.map(category => [{
+    text: categoryLabel(category.slug, lang),
+    callback_data: "sub:" + category.id
+  }]);
+
+  rows.push([{
+    text: lang === "en" ? "⬅️ Back" : "⬅️ Kembali",
+    callback_data: "categories"
+  }]);
+
+  const text =
+    "📂 <b>" + escapeHtml(categoryLabel(parent.slug, lang)) +
+    "</b>\n\n" +
+    (lang === "en" ? "Choose a subcategory." : "Pilih subkategori.");
+
+  return editMessage(
+    env,
+    chatId,
+    messageId,
+    text,
+    telegramKeyboard(rows)
+  );
+}
+
+// ======================================================
+// 6. CATALOG AND TITLE DETAILS
+// ======================================================
+
+async function showSubcategoryTitles(
+  env,
+  chatId,
+  userId,
+  categoryId,
+  messageId
+) {
+  const lang = await getLanguage(env, userId);
+  const category = await getCategoryById(env, categoryId);
+
+  if (!category) {
+    return sendMessage(env, chatId, "Kategori tidak ditemukan.");
+  }
+
+  const result = await env.DB.prepare(`
+    SELECT id, title, release_year
+    FROM titles
+    WHERE category_id = ?
+      AND status = 'active'
+    ORDER BY release_year DESC, title ASC
+    LIMIT 20
+  `).bind(categoryId).all();
+
+  const titles = result.results || [];
+
+  const rows = titles.map(item => [{
+    text: "🎞 " + item.title +
+      (item.release_year ? " (" + item.release_year + ")" : ""),
+    callback_data: "title:" + item.id
+  }]);
+
+  rows.push([{
+    text: lang === "en" ? "⬅️ Back" : "⬅️ Kembali",
+    callback_data: "parent:" + category.parent_id
+  }]);
+
+  const text = titles.length
+    ? "🎬 <b>" + escapeHtml(categoryLabel(category.slug, lang)) +
+      "</b>\n\n" +
+      (lang === "en" ? "Select a title:" : "Pilih judul:")
+    : "🎬 <b>" + escapeHtml(categoryLabel(category.slug, lang)) +
+      "</b>\n\n" +
+      (lang === "en"
+        ? "No titles available yet."
+        : "Belum ada judul tersedia.");
+
+  return editMessage(
+    env,
+    chatId,
+    messageId,
+    text,
+    telegramKeyboard(rows)
+  );
+}
+
+async function showTitleDetail(env, chatId, userId, titleId, messageId) {
+  const lang = await getLanguage(env, userId);
+
+  const title = await env.DB.prepare(`
+    SELECT
+      id,
       title,
       original_title,
       description,
       release_year,
       country,
-      content_kind,
-      category_id,
       genres,
-      status,
+      content_kind,
       rights_status
-    )
-    VALUES (?, ?, ?, ?, ?, 'movie', ?, ?, 'active', 'pending')
-  `).bind(
-    item.title,
-    item.originalTitle || null,
-    item.description || null,
-    item.year || null,
-    item.country || null,
-    item.categoryId,
-    JSON.stringify(item.genres || [])
-  ).run();
+    FROM titles
+    WHERE id = ?
+      AND status = 'active'
+    LIMIT 1
+  `).bind(titleId).first();
 
-  const titleId = inserted.meta?.last_row_id;
-
-  if (!titleId) {
-    throw new Error(`Could not save title: ${item.title}`);
+  if (!title) {
+    return sendMessage(
+      env,
+      chatId,
+      lang === "en" ? "Title not found." : "Judul tidak ditemukan."
+    );
   }
 
+  const description = title.description
+    ? escapeHtml(title.description)
+    : (lang === "en" ? "No description available." : "Deskripsi belum tersedia.");
+
+  const text =
+    "🎬 <b>" + escapeHtml(title.title) + "</b>\n\n" +
+    (title.original_title
+      ? "Original: " + escapeHtml(title.original_title) + "\n"
+      : "") +
+    "📅 " + (title.release_year || "-") + "\n" +
+    "🌍 " + escapeHtml(title.country || "-") + "\n" +
+    "🏷 " + escapeHtml(title.genres || "-") + "\n\n" +
+    description + "\n\n" +
+    (
+      title.rights_status === "approved"
+        ? (
+          lang === "en"
+            ? "Rights approved. Playback still requires an active authorized media source."
+            : "Hak telah disetujui. Pemutaran tetap membutuhkan sumber media resmi yang aktif."
+        )
+        : (
+          lang === "en"
+            ? "Playback unavailable. Streaming rights are still pending."
+            : "Belum bisa diputar. Hak streaming masih menunggu verifikasi."
+        )
+    );
+
+  return editMessage(
+    env,
+    chatId,
+    messageId,
+    text,
+    telegramKeyboard([
+      [{
+        text: lang === "en" ? "⬅️ Catalog" : "⬅️ Katalog",
+        callback_data: "categories"
+      }],
+      [{
+        text: lang === "en" ? "🏠 Home" : "🏠 Menu Utama",
+        callback_data: "home"
+      }]
+    ])
+  );
+}
+
+// ======================================================
+// 7. SEARCH
+// ======================================================
+
+async function searchTitles(env, chatId, userId, query) {
+  const lang = await getLanguage(env, userId);
+  const clean = String(query || "").trim().slice(0, 100);
+
+  if (clean.length < 2) {
+    return sendMessage(
+      env,
+      chatId,
+      lang === "en"
+        ? "Enter at least 2 characters."
+        : "Masukkan minimal 2 karakter."
+    );
+  }
+
+  const result = await env.DB.prepare(`
+    SELECT id, title, release_year
+    FROM titles
+    WHERE status = 'active'
+      AND (title LIKE ? OR original_title LIKE ?)
+    ORDER BY release_year DESC, title ASC
+    LIMIT 15
+  `).bind("%" + clean + "%", "%" + clean + "%").all();
+
+  const titles = result.results || [];
+
+  const rows = titles.map(item => [{
+    text: "🎞 " + item.title +
+      (item.release_year ? " (" + item.release_year + ")" : ""),
+    callback_data: "title:" + item.id
+  }]);
+
+  rows.push([{
+    text: lang === "en" ? "🏠 Home" : "🏠 Menu Utama",
+    callback_data: "home"
+  }]);
+
+  const text = titles.length
+    ? "🔎 <b>" +
+      (lang === "en" ? "Search results" : "Hasil pencarian") +
+      "</b>: " + escapeHtml(clean)
+    : (
+      lang === "en"
+        ? "No results found for: "
+        : "Tidak ditemukan hasil untuk: "
+    ) + escapeHtml(clean);
+
+  return sendMessage(env, chatId, text, telegramKeyboard(rows));
+}
+
+// ======================================================
+// 8. WIKIDATA METADATA
+// ======================================================
+
+async function getWikidataEntities(ids) {
+  const validIds = ids.filter(id => /^Q[1-9][0-9]*$/.test(id));
+
+  if (!validIds.length) return [];
+
+  const url = new URL("https://www.wikidata.org/w/api.php");
+
+  url.searchParams.set("action", "wbgetentities");
+  url.searchParams.set("ids", validIds.join("|"));
+  url.searchParams.set("languages", "en");
+  url.searchParams.set("props", "labels|descriptions|claims");
+  url.searchParams.set("format", "json");
+
+  const response = await fetch(url, {
+    headers: { "User-Agent": "MoviesLoungeBot/1.0" }
+  });
+
+  if (!response.ok) {
+    throw new Error("Wikidata request failed.");
+  }
+
+  const data = await response.json();
+
+  return Object.values(data.entities || {}).filter(
+    item => item && !item.missing
+  );
+}
+
+function getClaimIds(entity, property) {
+  return (entity.claims?.[property] || [])
+    .map(claim => claim.mainsnak?.datavalue?.value?.id)
+    .filter(Boolean);
+}
+
+function getWikidataYear(entity) {
+  const value = entity.claims?.P577?.[0]?.mainsnak?.datavalue?.value?.time;
+
+  if (!value) return null;
+
+  const match = String(value).match(/[+-](\d{4})-/);
+
+  return match ? Number(match[1]) : null;
+}
+
+async function getWikidataLabels(ids) {
+  if (!ids.length) return {};
+
+  const entities = await getWikidataEntities(ids);
+
+  const output = {};
+
+  for (const entity of entities) {
+    output[entity.id] =
+      entity.labels?.en?.value ||
+      entity.labels?.id?.value ||
+      entity.id;
+  }
+
+  return output;
+}
+
+async function saveMetadataSource(env, data) {
   await env.DB.prepare(`
-    INSERT INTO external_ids (
-      title_id,
-      provider,
-      external_id,
-      external_url
-    )
-    VALUES (?, 'wikidata', ?, ?)
-  `).bind(titleId, item.entityId, sourceUrl).run();
+    DELETE FROM metadata_sources
+    WHERE title_id = ? AND provider = ?
+  `).bind(data.titleId, data.provider).run();
 
   await env.DB.prepare(`
     INSERT INTO metadata_sources (
@@ -401,761 +657,1119 @@ async function saveWikidataTitle(env, item) {
       license_name,
       license_url,
       attribution,
-      commercial_allowed
+      commercial_allowed,
+      fetched_at
     )
-    VALUES (
-      ?, 'wikidata', ?, 'CC0 1.0',
-      'https://creativecommons.org/publicdomain/zero/1.0/',
-      'Data from Wikidata (CC0)', 1
-    )
-  `).bind(titleId, sourceUrl).run();
-
-  return {
-    imported: true,
-    titleId
-  };
+    VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+  `).bind(
+    data.titleId,
+    data.provider,
+    data.sourceUrl || null,
+    data.licenseName || null,
+    data.licenseUrl || null,
+    data.attribution || null,
+    data.commercialAllowed ? 1 : 0
+  ).run();
 }
 
-// ========================================
-// IMPORT INCEPTION TEST
-// ========================================
-
-async function importInception(env) {
-  const entityId = "Q25188";
-  const entities = await getWikidataEntities([entityId]);
-  const entity = entities[entityId];
-
-  if (!entity || entity.missing !== undefined) {
-    throw new Error("Inception was not found in Wikidata");
-  }
-
-  const claims = entity.claims || {};
-  const countryIds = claimEntityIds(claims, "P495");
-  const genreIds = claimEntityIds(claims, "P136");
-
-  const related = await getWikidataEntities(
-    [...countryIds, ...genreIds],
-    "labels"
-  );
-
-  const labels = {};
-
-  for (const [id, value] of Object.entries(related)) {
-    labels[id] =
-      value.labels?.en?.value ||
-      value.labels?.id?.value ||
-      id;
-  }
-
-  const categoryId = await getCategoryId(env, "west-film");
-
+async function saveWikidataTitle(env, entity, categoryId, contentKind) {
+  const wikidataId = entity.id;
   const title =
     entity.labels?.en?.value ||
-    entity.labels?.id?.value ||
-    "Inception";
+    entity.labels?.id?.value;
 
-  const result = await saveWikidataTitle(env, {
-    entityId,
-    title,
-    originalTitle: null,
-    description: entity.descriptions?.en?.value || null,
-    year: wikidataYear(claims),
-    country: countryIds.map(id => labels[id]).filter(Boolean).join(", "),
-    genres: genreIds.map(id => labels[id]).filter(Boolean),
-    categoryId
+  if (!title) return { skipped: true };
+
+  const existing = await env.DB.prepare(`
+    SELECT title_id
+    FROM external_ids
+    WHERE provider = 'wikidata'
+      AND external_id = ?
+    LIMIT 1
+  `).bind(wikidataId).first();
+
+  const description =
+    entity.descriptions?.en?.value || null;
+
+  const releaseYear = getWikidataYear(entity);
+
+  const countryIds = getClaimIds(entity, "P495");
+  const genreIds = getClaimIds(entity, "P136");
+
+  const labels = await getWikidataLabels([
+    ...countryIds,
+    ...genreIds
+  ]);
+
+  const country = countryIds.length
+    ? labels[countryIds[0]]
+    : null;
+
+  const genres = genreIds
+    .map(id => labels[id])
+    .filter(Boolean)
+    .join(", ") || null;
+
+  let titleId;
+
+  if (existing) {
+    titleId = existing.title_id;
+
+    await env.DB.prepare(`
+      UPDATE titles
+      SET
+        title = ?,
+        description = ?,
+        release_year = ?,
+        country = ?,
+        genres = ?,
+        category_id = ?,
+        content_kind = ?
+      WHERE id = ?
+    `).bind(
+      title,
+      description,
+      releaseYear,
+      country,
+      genres,
+      categoryId,
+      contentKind,
+      titleId
+    ).run();
+
+  } else {
+    const inserted = await env.DB.prepare(`
+      INSERT INTO titles (
+        title,
+        description,
+        release_year,
+        country,
+        genres,
+        category_id,
+        content_kind,
+        status,
+        rights_status
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'pending')
+    `).bind(
+      title,
+      description,
+      releaseYear,
+      country,
+      genres,
+      categoryId,
+      contentKind
+    ).run();
+
+    titleId = inserted.meta?.last_row_id;
+
+    if (!titleId) {
+      throw new Error("Could not create title record.");
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO external_ids (
+        title_id,
+        provider,
+        external_id,
+        external_url
+      )
+      VALUES (?, 'wikidata', ?, ?)
+    `).bind(
+      titleId,
+      wikidataId,
+      "https://www.wikidata.org/wiki/" + wikidataId
+    ).run();
+  }
+
+  await saveMetadataSource(env, {
+    titleId,
+    provider: "wikidata",
+    sourceUrl: "https://www.wikidata.org/wiki/" + wikidataId,
+    licenseName: "CC0",
+    licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+    attribution: "Wikidata",
+    commercialAllowed: true
   });
 
   return {
-    success: true,
-    ...result,
-    title,
-    category: "West Film",
-    provider: "Wikidata",
-    rightsStatus: "pending"
-  };
-    }
-
- 
-// ========================================
-// BULK IMPORT WEST FILM
-// NO SPARQL - ENTITY API ONLY
-// ========================================
-
-const WEST_FILM_IDS = [
-  "Q25188",    // Inception
-  "Q83495",    // The Matrix
-  "Q44578",    // Titanic
-  "Q24871",    // Avatar
-  "Q163872",   // The Dark Knight
-  "Q104123",   // Pulp Fiction
-  "Q134773",   // Forrest Gump
-  "Q47703",    // The Godfather
-  "Q13417189", // Interstellar
-  "Q483941"    // Schindler's List
-];
-
-async function bulkImportWestFilm(env, offset = 0) {
-  const batchSize = 10;
-
-  offset = Math.max(
-    0,
-    Math.min(WEST_FILM_IDS.length, Number(offset) || 0)
-  );
-
-  const selectedIds = WEST_FILM_IDS.slice(
-    offset,
-    offset + batchSize
-  );
-
-  const categoryId = await getCategoryId(env, "west-film");
-
-  if (!selectedIds.length) {
-    return {
-      success: true,
-      category: "West Film",
-      requested: batchSize,
-      received: 0,
-      imported: 0,
-      skipped: 0,
-      failed: 0,
-      nextOffset: offset,
-      finished: true,
-      rightsStatus: "pending"
-    };
-  }
-
-  const entities = await getWikidataEntities(selectedIds);
-
-  const validEntities = [];
-  const errors = [];
-  const relatedIds = [];
-
-  for (const entityId of selectedIds) {
-    const entity = entities[entityId];
-
-    if (!entity || entity.missing !== undefined) {
-      errors.push({
-        entityId,
-        error: "Entity not found"
-      });
-      continue;
-    }
-
-    const claims = entity.claims || {};
-    const instanceIds = claimEntityIds(claims, "P31");
-
-    // Q11424 = feature film.
-    if (!instanceIds.includes("Q11424")) {
-      errors.push({
-        entityId,
-        title: entity.labels?.en?.value || entityId,
-        error: "Not classified as a feature film"
-      });
-      continue;
-    }
-
-    const countryIds = claimEntityIds(claims, "P495");
-    const genreIds = claimEntityIds(claims, "P136");
-
-    relatedIds.push(...countryIds, ...genreIds);
-
-    validEntities.push({
-      entityId,
-      entity,
-      countryIds,
-      genreIds
-    });
-  }
-
-  const relatedEntities = await getWikidataEntities(
-    relatedIds,
-    "labels"
-  );
-
-  const labels = {};
-
-  for (const [id, entity] of Object.entries(relatedEntities)) {
-    labels[id] =
-      entity.labels?.en?.value ||
-      entity.labels?.id?.value ||
-      id;
-  }
-
-  let imported = 0;
-  let skipped = 0;
-
-  for (const item of validEntities) {
-    const title =
-      item.entity.labels?.en?.value ||
-      item.entity.labels?.id?.value ||
-      item.entityId;
-
-    try {
-      const result = await saveWikidataTitle(env, {
-        entityId: item.entityId,
-        title,
-        originalTitle: null,
-        description: item.entity.descriptions?.en?.value || null,
-        year: wikidataYear(item.entity.claims || {}),
-        country: item.countryIds
-          .map(id => labels[id])
-          .filter(Boolean)
-          .join(", "),
-        genres: item.genreIds
-          .map(id => labels[id])
-          .filter(Boolean),
-        categoryId
-      });
-
-      if (result.imported) {
-        imported++;
-      } else {
-        skipped++;
-      }
-    } catch (error) {
-      errors.push({
-        entityId: item.entityId,
-        title,
-        error: error.message
-      });
-    }
-  }
-
-  return {
-    success: errors.length === 0,
-    category: "West Film",
-    provider: "Wikidata Entity API",
-    requested: batchSize,
-    received: selectedIds.length,
-    imported,
-    skipped,
-    failed: errors.length,
-    nextOffset: offset + selectedIds.length,
-    finished: offset + selectedIds.length >= WEST_FILM_IDS.length,
-    rightsStatus: "pending",
-    errors
+    titleId,
+    wikidataId,
+    action: existing ? "updated" : "inserted"
   };
 }
 
+async function bulkImportCatalog(env, config, offset = 0) {
+  const categoryId = await getCategoryId(env, config.slug);
 
-async function fixWestFilmTitles(env) {
-  const filmTitles = {
-    Q25188: "Inception",
-    Q83495: "The Matrix",
-    Q44578: "Titanic",
-    Q24871: "Avatar",
-    Q163872: "The Dark Knight",
-    Q104123: "Pulp Fiction",
-    Q134773: "Forrest Gump",
-    Q47703: "The Godfather",
-    Q13417189: "Interstellar",
-    Q483941: "Schindler's List"
-  };
+  if (!categoryId) {
+    throw new Error("Category not found: " + config.slug);
+  }
 
+  const ids = config.ids || [];
+  const batchSize = Math.min(Number(config.batchSize) || 10, 20);
+  const batch = ids.slice(offset, offset + batchSize);
+
+  const entities = await getWikidataEntities(batch);
+
+  let inserted = 0;
   let updated = 0;
   let skipped = 0;
-  const results = [];
 
-  for (const [entityId, title] of Object.entries(filmTitles)) {
-    const result = await env.DB.prepare(`
-      UPDATE titles
-      SET title = ?
-      WHERE id = (
-        SELECT title_id
-        FROM external_ids
-        WHERE provider = 'wikidata'
-          AND external_id = ?
-        LIMIT 1
-      )
-    `).bind(title, entityId).run();
+  for (const entity of entities) {
+    const instances = getClaimIds(entity, "P31");
 
-    if (result.meta?.changes > 0) {
-      updated++;
-      results.push({ entityId, title, status: "updated" });
-    } else {
+    if (config.kind === "movie" && !instances.includes("Q11424")) {
       skipped++;
-      results.push({ entityId, title, status: "not_found" });
+      continue;
+    }
+
+    const result = await saveWikidataTitle(
+      env,
+      entity,
+      categoryId,
+      config.kind
+    );
+
+    if (result.skipped) {
+      skipped++;
+    } else if (result.action === "inserted") {
+      inserted++;
+    } else {
+      updated++;
     }
   }
 
   return {
-    success: true,
-    category: "West Film",
+    category: config.slug,
+    inserted,
     updated,
     skipped,
-    results,
-    rightsStatus: "pending"
+    nextOffset: offset + batch.length,
+    done: offset + batch.length >= ids.length
   };
 }
 
-// ========================================
-// ADMIN PAGE
-// ========================================
+// ======================================================
+// 9. TVMAZE METADATA
+// ======================================================
 
-function adminTestPage() {
-  return `<!DOCTYPE html>
-<html lang="id">
+async function getTVmazeShow(showId) {
+  const response = await fetch(
+    "https://api.tvmaze.com/shows/" + encodeURIComponent(showId)
+  );
+
+  if (!response.ok) {
+    throw new Error("TVmaze show not found: " + showId);
+  }
+
+  return response.json();
+}
+
+function cleanTVmazeSummary(summary) {
+  return String(summary || "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function saveTVmazeSeries(env, show, categorySlug) {
+  const categoryId = await getCategoryId(env, categorySlug);
+
+  if (!categoryId) {
+    throw new Error("Category not found: " + categorySlug);
+  }
+
+  const existing = await env.DB.prepare(`
+    SELECT title_id
+    FROM external_ids
+    WHERE provider = 'tvmaze'
+      AND external_id = ?
+    LIMIT 1
+  `).bind(String(show.id)).first();
+
+  let titleId;
+
+  if (existing) {
+    titleId = existing.title_id;
+
+    await env.DB.prepare(`
+      UPDATE titles
+      SET
+        title = ?,
+        description = ?,
+        release_year = ?,
+        country = ?,
+        category_id = ?,
+        content_kind = 'series'
+      WHERE id = ?
+    `).bind(
+      show.name,
+      cleanTVmazeSummary(show.summary),
+      show.premiered ? Number(show.premiered.slice(0, 4)) : null,
+      show.network?.country?.name || show.webChannel?.country?.name || null,
+      categoryId,
+      titleId
+    ).run();
+
+  } else {
+    const inserted = await env.DB.prepare(`
+      INSERT INTO titles (
+        title,
+        description,
+        release_year,
+        country,
+        category_id,
+        content_kind,
+        status,
+        rights_status
+      )
+      VALUES (?, ?, ?, ?, ?, 'series', 'active', 'pending')
+    `).bind(
+      show.name,
+      cleanTVmazeSummary(show.summary),
+      show.premiered ? Number(show.premiered.slice(0, 4)) : null,
+      show.network?.country?.name || show.webChannel?.country?.name || null,
+      categoryId
+    ).run();
+
+    titleId = inserted.meta?.last_row_id;
+
+    if (!titleId) {
+      throw new Error("Could not create TVmaze title.");
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO external_ids (
+        title_id,
+        provider,
+        external_id,
+        external_url
+      )
+      VALUES (?, 'tvmaze', ?, ?)
+    `).bind(
+      titleId,
+      String(show.id),
+      show.url || null
+    ).run();
+  }
+
+  await saveMetadataSource(env, {
+    titleId,
+    provider: "tvmaze",
+    sourceUrl: show.url,
+    licenseName: "TVmaze terms",
+    licenseUrl: "https://www.tvmaze.com/api",
+    attribution: "TVmaze",
+    commercialAllowed: false
+  });
+
+  return {
+    titleId,
+    tvmazeId: show.id,
+    action: existing ? "updated" : "inserted"
+  };
+}
+
+async function bulkImportTVmaze(env, config, offset = 0) {
+  const ids = config.ids || [];
+  const batchSize = Math.min(Number(config.batchSize) || 10, 20);
+  const batch = ids.slice(offset, offset + batchSize);
+
+  let inserted = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  for (const id of batch) {
+    try {
+      const show = await getTVmazeShow(id);
+      const result = await saveTVmazeSeries(
+        env,
+        show,
+        config.slug
+      );
+
+      if (result.action === "inserted") inserted++;
+      else updated++;
+
+    } catch (error) {
+      skipped++;
+    }
+  }
+
+  return {
+    category: config.slug,
+    inserted,
+    updated,
+    skipped,
+    nextOffset: offset + batch.length,
+    done: offset + batch.length >= ids.length
+  };
+}
+
+// ======================================================
+// 10. METADATA SYNC
+// ======================================================
+
+async function runMetadataSync(env) {
+  const startedAt = new Date().toISOString();
+
+  const summary = {
+    inserted: 0,
+    updated: 0,
+    skipped: 0,
+    results: []
+  };
+
+  for (const config of CATEGORY_CONFIGS) {
+    if (!config.ids.length) continue;
+
+    const result = await bulkImportCatalog(
+      env,
+      {
+        ...config,
+        batchSize: config.batchSize || 10
+      },
+      0
+    );
+
+    summary.inserted += result.inserted;
+    summary.updated += result.updated;
+    summary.skipped += result.skipped;
+    summary.results.push(result);
+  }
+
+  for (const config of TVMAZE_CONFIGS) {
+    if (!config.ids.length) continue;
+
+    const result = await bulkImportTVmaze(
+      env,
+      config,
+      0
+    );
+
+    summary.inserted += result.inserted;
+    summary.updated += result.updated;
+    summary.skipped += result.skipped;
+    summary.results.push(result);
+  }
+
+  return {
+    ...summary,
+    startedAt,
+    finishedAt: new Date().toISOString()
+  };
+}
+
+// ======================================================
+// 11. AUTO-SYNC TABLES AND HISTORY
+// ======================================================
+
+async function ensureAutoSyncTables(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS auto_sync_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      enabled INTEGER NOT NULL DEFAULT 0,
+      interval_hours INTEGER NOT NULL DEFAULT 6,
+      next_sync_at TEXT,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS sync_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      started_at TEXT,
+      finished_at TEXT,
+      status TEXT NOT NULL,
+      inserted INTEGER DEFAULT 0,
+      updated INTEGER DEFAULT 0,
+      skipped INTEGER DEFAULT 0,
+      details TEXT
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO auto_sync_settings (
+      id, enabled, interval_hours, next_sync_at
+    )
+    VALUES (1, 0, 6, NULL)
+  `).run();
+}
+
+async function getAutoSyncSettings(env) {
+  await ensureAutoSyncTables(env);
+
+  const row = await env.DB.prepare(`
+    SELECT enabled, interval_hours, next_sync_at, updated_at
+    FROM auto_sync_settings
+    WHERE id = 1
+  `).first();
+
+  return {
+    enabled: Boolean(row?.enabled),
+    intervalHours: Number(row?.interval_hours || 6),
+    nextSyncAt: row?.next_sync_at || null,
+    updatedAt: row?.updated_at || null
+  };
+}
+
+async function updateAutoSyncSettings(env, settings) {
+  await ensureAutoSyncTables(env);
+
+  const interval = Number(settings.intervalHours || 6);
+  const allowed = [1, 3, 6, 12, 24];
+
+  if (!allowed.includes(interval)) {
+    throw new Error("Interval must be 1, 3, 6, 12, or 24 hours.");
+  }
+
+  const enabled = settings.enabled ? 1 : 0;
+
+  const nextSync = enabled
+    ? new Date(Date.now() + interval * 3600000).toISOString()
+    : null;
+
+  await env.DB.prepare(`
+    UPDATE auto_sync_settings
+    SET
+      enabled = ?,
+      interval_hours = ?,
+      next_sync_at = ?,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = 1
+  `).bind(enabled, interval, nextSync).run();
+
+  return getAutoSyncSettings(env);
+}
+
+async function recordSyncLog(env, data) {
+  await ensureAutoSyncTables(env);
+
+  await env.DB.prepare(`
+    INSERT INTO sync_logs (
+      started_at,
+      finished_at,
+      status,
+      inserted,
+      updated,
+      skipped,
+      details
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    data.startedAt || new Date().toISOString(),
+    data.finishedAt || new Date().toISOString(),
+    data.status || "completed",
+    data.inserted || 0,
+    data.updated || 0,
+    data.skipped || 0,
+    JSON.stringify(data.details || {})
+  ).run();
+}
+
+async function getSyncHistory(env) {
+  await ensureAutoSyncTables(env);
+
+  const result = await env.DB.prepare(`
+    SELECT *
+    FROM sync_logs
+    ORDER BY id DESC
+    LIMIT 50
+  `).all();
+
+  return result.results || [];
+}
+
+// ======================================================
+// 12. ADMIN AUTHENTICATION
+// ======================================================
+
+function isAdminAuthorized(request, env) {
+  const expected = env.ADMIN_SECRET;
+  const supplied = request.headers.get("x-admin-secret") || "";
+
+  return Boolean(expected && supplied && supplied === expected);
+}
+
+// ======================================================
+// 13. ADMIN DASHBOARD
+// ======================================================
+
+function adminPage() {
+  return `<!doctype html>
+<html>
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Movies Admin</title>
 <style>
-body {
-  font-family: Arial, sans-serif;
-  background: #111;
-  color: white;
-  padding: 24px;
-  max-width: 600px;
-  margin: auto;
-}
-input, button {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 14px;
-  margin: 8px 0;
-  border-radius: 8px;
-  border: 0;
-}
-button {
-  background: #e0b76b;
-  font-weight: bold;
-}
-pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  background: #222;
-  padding: 14px;
-  border-radius: 8px;
-}
-.card {
-  background: #202020;
-  padding: 16px;
-  margin: 16px 0;
-  border-radius: 12px;
-}
+body{background:#101114;color:#fff;font-family:Arial;margin:0;padding:20px}
+main{max-width:700px;margin:auto}
+section{background:#202127;padding:18px;border-radius:12px;margin-bottom:15px}
+input,select,button{width:100%;box-sizing:border-box;padding:12px;margin:7px 0;border-radius:7px;border:1px solid #444;background:#303139;color:white}
+button{background:#625bd7;border:0;font-weight:bold}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}
 </style>
 </head>
 <body>
-<h2>🎬 Movies Admin</h2>
-<p>Private catalog management</p>
+<main>
+<h1>🎬 Movies Admin</h1>
 
-<div class="card">
-  <h3>🔐 Admin Secret</h3>
-  <input
-    id="secret"
-    type="password"
-    placeholder="WEBHOOK_SETUP_SECRET"
-    autocomplete="off"
-    required
-  >
-</div>
+<section>
+<h3>Admin Secret</h3>
+<input id="secret" type="password" placeholder="ADMIN_SECRET">
+<button onclick="loadSettings()">Connect</button>
+</section>
 
-<div class="card">
-  <h3>🎬 Import Inception</h3>
-  <button onclick="runAction('inception')">
-    Import Inception
-  </button>
-</div>
+<section>
+<h3>Auto-Sync</h3>
+<label><input id="enabled" type="checkbox" style="width:auto"> Enable Auto-Sync</label>
+<select id="interval">
+<option value="1">Every 1 hour</option>
+<option value="3">Every 3 hours</option>
+<option value="6">Every 6 hours</option>
+<option value="12">Every 12 hours</option>
+<option value="24">Every 24 hours</option>
+</select>
+<button onclick="saveSettings()">Save Settings</button>
+</section>
 
-<div class="card">
-  <h3>🌎 Bulk Import West Film</h3>
-  <p>Import up to 10 titles per batch from Wikidata.</p>
-  <input
-    id="offset"
-    type="number"
-    value="0"
-    min="0"
-    max="10"
-  >
-  <button onclick="runAction('bulk')">
-    Start Bulk Import
-  </button>
-  <div class="card">
-  <h3>🛠 Fix West Film Titles</h3>
-  <p>Perbaiki nama film yang masih tampil sebagai kode QID.</p>
-  <button onclick="runAction('fix-titles')">
-    Fix West Film Titles
-  </button>
-</div>
-</div>
+<section>
+<h3>Metadata</h3>
+<button onclick="syncNow()">Sync Now</button>
+<button onclick="history()">Sync History</button>
+</section>
 
-<pre id="result">Menunggu proses...</pre>
+<section>
+<h3>Wikidata Bulk Import</h3>
+<select id="category">
+<option value="west-film">West Film</option>
+<option value="west-series">West Series</option>
+<option value="anime-series">Anime Series</option>
+<option value="anime-movie">Anime Movie</option>
+<option value="full-chinese-drama">Full-Length Chinese Drama</option>
+<option value="chinese-short-drama">Short Chinese Drama</option>
+<option value="korea-drama">Korea Drama</option>
+<option value="korea-movie">Korea Movie</option>
+<option value="japan-drama">Japan Drama</option>
+<option value="japan-movie">Japan Movie</option>
+</select>
+<input id="wikidata" placeholder="Wikidata IDs, e.g. Q123,Q456">
+<button onclick="bulkWikidata()">Import Wikidata</button>
+</section>
+
+<section>
+<h3>TVmaze Bulk Import</h3>
+<select id="tvcategory">
+<option value="west-series">West Series</option>
+<option value="full-chinese-drama">Full-Length Chinese Drama</option>
+<option value="chinese-short-drama">Short Chinese Drama</option>
+<option value="korea-drama">Korea Drama</option>
+<option value="japan-drama">Japan Drama</option>
+</select>
+<input id="tvids" placeholder="TVmaze IDs, e.g. 1,2,3">
+<button onclick="bulkTVmaze()">Import TVmaze</button>
+</section>
+
+<section>
+<h3>Inception Test Import</h3>
+<button onclick="inception()">Import Inception Metadata</button>
+</section>
+
+<section>
+<h3>Response</h3>
+<pre id="output">Not connected.</pre>
+</section>
+</main>
 
 <script>
-async function runAction(action) {
-  const secret = document.getElementById("secret").value;
-  const output = document.getElementById("result");
-
-  if (!secret) {
-    output.textContent = "Masukkan admin secret terlebih dahulu.";
-    return;
-  }
-
-  output.textContent = "Sedang memproses...";
-
-  const endpoint = action === "bulk"
-  ? "/admin/bulk-west"
-  : action === "fix-titles"
-    ? "/admin/fix-west-titles"
-    : "/admin/import-inception";
-
-  const body = action === "bulk"
-    ? JSON.stringify({
-        offset: Number(document.getElementById("offset").value)
-      })
-    : null;
-
-  try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-admin-secret": secret
-      },
-      body
-    });
-
-    const data = await response.json();
-    output.textContent = JSON.stringify(data, null, 2);
-
-    if (action === "bulk" && data.nextOffset !== undefined) {
-      document.getElementById("offset").value = data.nextOffset;
-    }
-
-    document.getElementById("secret").value = "";
-  } catch (error) {
-    output.textContent = "Error: " + error.message;
-  }
+function auth(){
+ return {"x-admin-secret":document.getElementById("secret").value.trim()};
+}
+function show(data){
+ document.getElementById("output").textContent =
+  typeof data==="string" ? data : JSON.stringify(data,null,2);
+}
+async function api(path,method="GET",body=null){
+ const headers=auth();
+ if(body!==null) headers["Content-Type"]="application/json";
+ const response=await fetch(path,{
+  method,headers,
+  body:body===null?undefined:JSON.stringify(body)
+ });
+ const data=await response.json();
+ if(!response.ok) throw new Error(data.error||"Request failed");
+ return data;
+}
+async function loadSettings(){
+ try{
+  const d=await api("/admin/settings");
+  document.getElementById("enabled").checked=d.settings.enabled;
+  document.getElementById("interval").value=d.settings.intervalHours;
+  show(d);
+ }catch(e){show(e.message);}
+}
+async function saveSettings(){
+ try{
+  show(await api("/admin/settings","POST",{
+   enabled:document.getElementById("enabled").checked,
+   intervalHours:Number(document.getElementById("interval").value)
+  }));
+ }catch(e){show(e.message);}
+}
+async function syncNow(){
+ try{show(await api("/admin/sync-now","POST",{}));}
+ catch(e){show(e.message);}
+}
+async function history(){
+ try{show(await api("/admin/sync-history"));}
+ catch(e){show(e.message);}
+}
+async function bulkWikidata(){
+ try{
+  const ids=document.getElementById("wikidata").value.split(",").map(x=>x.trim()).filter(Boolean);
+  show(await api("/admin/bulk-catalog","POST",{
+   categorySlug:document.getElementById("category").value,
+   ids,batchSize:10,offset:0
+  }));
+ }catch(e){show(e.message);}
+}
+async function bulkTVmaze(){
+ try{
+  const ids=document.getElementById("tvids").value.split(",").map(x=>Number(x.trim())).filter(Boolean);
+  show(await api("/admin/bulk-tvmaze","POST",{
+   categorySlug:document.getElementById("tvcategory").value,
+   ids,batchSize:10,offset:0
+  }));
+ }catch(e){show(e.message);}
+}
+async function inception(){
+ try{show(await api("/admin/import-inception","POST",{}));}
+ catch(e){show(e.message);}
 }
 </script>
 </body>
 </html>`;
 }
 
-// ========================================
-// TELEGRAM UPDATE HANDLER
-// ========================================
+// ======================================================
+// 14. ADMIN API
+// ======================================================
 
-async function handleUpdate(request, env) {
-  const secret = request.headers.get(
-    "X-Telegram-Bot-Api-Secret-Token"
-  );
+async function adminRoute(request, env, url) {
+  const path = url.pathname;
+  const method = request.method;
 
-  if (secret !== env.TELEGRAM_WEBHOOK_SECRET) {
-    return new Response("Unauthorized", { status: 401 });
+  if (path === "/admin" && method === "GET") {
+    return html(adminPage());
   }
 
-  const update = await request.json();
+  if (!isAdminAuthorized(request, env)) {
+    return json({ ok: false, error: "Unauthorized." }, 401);
+  }
 
+  try {
+    if (path === "/admin/settings" && method === "GET") {
+      return json({
+        ok: true,
+        settings: await getAutoSyncSettings(env)
+      });
+    }
+
+    if (path === "/admin/settings" && method === "POST") {
+      const body = await request.json();
+
+      return json({
+        ok: true,
+        settings: await updateAutoSyncSettings(env, body)
+      });
+    }
+
+    if (path === "/admin/sync-now" && method === "POST") {
+      const result = await runMetadataSync(env);
+
+      await recordSyncLog(env, {
+        ...result,
+        status: "completed",
+        details: result
+      });
+
+      return json({ ok: true, result });
+    }
+
+    if (path === "/admin/bulk-catalog" && method === "POST") {
+      const body = await request.json();
+
+      const config = CATEGORY_CONFIGS.find(
+        item => item.slug === body.categorySlug
+      );
+
+      if (!config) {
+        return json({ ok: false, error: "Invalid category." }, 400);
+      }
+
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+
+      if (
+        !ids.length ||
+        ids.length > 100 ||
+        ids.some(id => !/^Q[1-9][0-9]*$/.test(id))
+      ) {
+        return json({ ok: false, error: "Invalid Wikidata IDs." }, 400);
+      }
+
+      const result = await bulkImportCatalog(
+        env,
+        {
+          ...config,
+          ids,
+          batchSize: Math.min(Number(body.batchSize) || 10, 20)
+        },
+        Math.max(0, Number(body.offset) || 0)
+      );
+
+      return json({ ok: true, result });
+    }
+
+    if (path === "/admin/bulk-tvmaze" && method === "POST") {
+      const body = await request.json();
+
+      const config = TVMAZE_CONFIGS.find(
+        item => item.slug === body.categorySlug
+      );
+
+      if (!config) {
+        return json({ ok: false, error: "Invalid TVmaze category." }, 400);
+      }
+
+      const ids = Array.isArray(body.ids) ? body.ids.map(Number) : [];
+
+      if (
+        !ids.length ||
+        ids.length > 100 ||
+        ids.some(id => !Number.isInteger(id) || id <= 0)
+      ) {
+        return json({ ok: false, error: "Invalid TVmaze IDs." }, 400);
+      }
+
+      const result = await bulkImportTVmaze(
+        env,
+        {
+          ...config,
+          ids,
+          batchSize: Math.min(Number(body.batchSize) || 10, 20)
+        },
+        Math.max(0, Number(body.offset) || 0)
+      );
+
+      return json({ ok: true, result });
+    }
+
+    if (path === "/admin/sync-history" && method === "GET") {
+      return json({
+        ok: true,
+        history: await getSyncHistory(env)
+      });
+    }
+
+    if (path === "/admin/import-inception" && method === "POST") {
+      const url = new URL("https://www.wikidata.org/w/api.php");
+
+      url.searchParams.set("action", "wbsearchentities");
+      url.searchParams.set("search", "Inception");
+      url.searchParams.set("language", "en");
+      url.searchParams.set("format", "json");
+      url.searchParams.set("limit", "10");
+
+      const response = await fetch(url);
+
+      if (!response.ok) {
+        throw new Error("Wikidata search failed.");
+      }
+
+      const data = await response.json();
+
+      const ids = (data.search || [])
+        .filter(item => /^Q[1-9][0-9]*$/.test(item.id))
+        .map(item => item.id);
+
+      const entities = await getWikidataEntities(ids);
+
+      const film = entities.find(entity =>
+        entity.labels?.en?.value?.toLowerCase() === "inception" &&
+        getClaimIds(entity, "P31").includes("Q11424")
+      );
+
+      if (!film) {
+        throw new Error("Verified Inception film entity not found.");
+      }
+
+      const categoryId = await getCategoryId(env, "west-film");
+
+      if (!categoryId) {
+        throw new Error("West Film category not found.");
+      }
+
+      const result = await saveWikidataTitle(
+        env,
+        film,
+        categoryId,
+        "movie"
+      );
+
+      return json({
+        ok: true,
+        result,
+        rightsStatus: "pending"
+      });
+    }
+
+    return json({ ok: false, error: "Endpoint not found." }, 404);
+
+  } catch (error) {
+    return json({
+      ok: false,
+      error: error.message || "Admin request failed."
+    }, 500);
+  }
+}
+
+// ======================================================
+// 15. TELEGRAM UPDATE HANDLER
+// ======================================================
+
+async function handleUpdate(update, env) {
   if (update.message) {
     const message = update.message;
     const user = message.from;
     const chatId = message.chat.id;
-    const text = message.text || "";
-
-    if (!user) return new Response("OK");
+    const text = String(message.text || "").trim();
 
     await saveUser(env, user);
 
-    if (text === "/start" || text === "/language") {
-      await sendMessage(env, chatId, languageMenu());
-      return new Response("OK");
+    if (text === "/start" || text === "/menu") {
+      return showMainMenu(env, chatId, user.id);
     }
 
-    const language = await getLanguage(env, user.id);
+    if (text === "/language") {
+      return showLanguageMenu(env, chatId, user.id);
+    }
 
-    await sendMessage(env, chatId, {
-      text: language === "en"
-        ? "Please use the menu below to explore Movies."
-        : "Silakan gunakan menu di bawah untuk menjelajahi Movies.",
-      reply_markup: mainMenu(language).reply_markup
-    });
+    if (text === "/categories") {
+      return showCategories(env, chatId, user.id);
+    }
 
-    return new Response("OK");
+    if (text === "/search") {
+      const lang = await getLanguage(env, user.id);
+
+      return sendMessage(
+        env,
+        chatId,
+        lang === "en"
+          ? "Send the title you want to search."
+          : "Kirim judul film atau series yang ingin dicari."
+      );
+    }
+
+    if (text.startsWith("/search ")) {
+      return searchTitles(env, chatId, user.id, text.slice(8));
+    }
+
+    if (text.startsWith("/")) {
+      return sendMessage(
+        env,
+        chatId,
+        "Gunakan /start untuk membuka menu Movies."
+      );
+    }
+
+    if (text) {
+      return searchTitles(env, chatId, user.id, text);
+    }
   }
 
   if (update.callback_query) {
     const callback = update.callback_query;
-    const data = callback.data || "";
-    const userId = callback.from.id;
-    const chatId = callback.message?.chat.id;
+    const user = callback.from;
+    const chatId = callback.message?.chat?.id;
     const messageId = callback.message?.message_id;
+    const data = String(callback.data || "");
 
-    await telegram(env, "answerCallbackQuery", {
-      callback_query_id: callback.id
-    });
+    await saveUser(env, user);
+    await answerCallback(env, callback.id);
 
-    if (!chatId || !messageId) return new Response("OK");
+    if (!chatId) return;
 
-    if (data === "lang:id" || data === "lang:en") {
+    if (data === "home") {
+      return showMainMenu(env, chatId, user.id, messageId);
+    }
+
+    if (data === "categories") {
+      return showCategories(env, chatId, user.id, messageId);
+    }
+
+    if (data === "language") {
+      return showLanguageMenu(env, chatId, user.id, messageId);
+    }
+
+    if (data === "search") {
+      const lang = await getLanguage(env, user.id);
+
+      return sendMessage(
+        env,
+        chatId,
+        lang === "en"
+          ? "Send the title you want to search."
+          : "Kirim judul yang ingin dicari."
+      );
+    }
+
+    if (data === "favorites" || data === "continue") {
+      const lang = await getLanguage(env, user.id);
+
+      return sendMessage(
+        env,
+        chatId,
+        lang === "en"
+          ? "This feature is not connected yet."
+          : "Fitur ini belum dihubungkan."
+      );
+    }
+
+    if (data.startsWith("setlang:")) {
       const language = data.split(":")[1];
 
-      await saveUser(env, callback.from);
-      await setLanguage(env, userId, language);
+      if (language === "id" || language === "en") {
+        await setLanguage(env, user.id, language);
+        return showMainMenu(env, chatId, user.id, messageId);
+      }
+    }
 
-      await editMessage(
-        env, chatId, messageId, mainMenu(language)
+    if (data.startsWith("parent:")) {
+      const id = Number(data.split(":")[1]);
+
+      if (Number.isInteger(id)) {
+        return showSubcategories(env, chatId, user.id, id, messageId);
+      }
+    }
+
+    if (data.startsWith("sub:")) {
+      const id = Number(data.split(":")[1]);
+
+      if (Number.isInteger(id)) {
+        return showSubcategoryTitles(env, chatId, user.id, id, messageId);
+      }
+    }
+
+    if (data.startsWith("title:")) {
+      const id = Number(data.split(":")[1]);
+
+      if (Number.isInteger(id)) {
+        return showTitleDetail(env, chatId, user.id, id, messageId);
+      }
+    }
+  }
+}
+
+// ======================================================
+// 16. CLOUDFLARE WORKER ENTRY POINT
+// ======================================================
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/" && request.method === "GET") {
+      return new Response("MoviesLoungeBot is running.");
+    }
+
+    if (
+      url.pathname === "/admin" ||
+      url.pathname.startsWith("/admin/")
+    ) {
+      return adminRoute(request, env, url);
+    }
+
+    if (
+      url.pathname === "/webhook" &&
+      request.method === "POST"
+    ) {
+      const expected = env.TELEGRAM_WEBHOOK_SECRET;
+      const supplied = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token"
+      );
+
+      if (!expected || supplied !== expected) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+
+      let update;
+
+      try {
+        update = await request.json();
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+
+      ctx.waitUntil(
+        handleUpdate(update, env).catch(error => {
+          console.error("Telegram update error:", error.message);
+        })
       );
 
       return new Response("OK");
     }
 
-    const language = await getLanguage(env, userId);
-    const en = language === "en";
+    return new Response("Not Found", { status: 404 });
+  },
 
-    if (data === "menu:home") {
-      await editMessage(
-        env, chatId, messageId, mainMenu(language)
-      );
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      await ensureAutoSyncTables(env);
 
-    } else if (data === "menu:movies") {
-      await editMessage(
-        env, chatId, messageId,
-        await categoryMenu(env, language)
-      );
+      const settings = await getAutoSyncSettings(env);
 
-    } else if (data.startsWith("cat:")) {
-      const categoryId = Number(data.split(":")[1]);
+      if (!settings.enabled) return;
 
-      if (!Number.isInteger(categoryId)) {
-        return new Response("OK");
-      }
+      const nextTime = settings.nextSyncAt
+        ? new Date(settings.nextSyncAt).getTime()
+        : 0;
 
-      await editMessage(
-        env, chatId, messageId,
-        await subcategoryMenu(env, categoryId, language)
-      );
+      if (nextTime && Date.now() < nextTime) return;
 
-    } else if (data.startsWith("sub:")) {
-      const subcategoryId = Number(data.split(":")[1]);
-
-      if (!Number.isInteger(subcategoryId)) {
-        return new Response("OK");
-      }
-
-      await editMessage(
-        env, chatId, messageId,
-        await subcategoryPage(env, subcategoryId, language)
-      );
-
-    } else if (data === "menu:settings") {
-      await editMessage(env, chatId, messageId, {
-        text: en
-          ? "⚙️ Settings\n\nChoose your language:"
-          : "⚙️ Pengaturan\n\nPilih bahasa:",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: "🇮🇩 Bahasa Indonesia", callback_data: "lang:id" },
-              { text: "🇬🇧 English", callback_data: "lang:en" }
-            ],
-            [{
-              text: en ? "⬅️ Back" : "⬅️ Kembali",
-              callback_data: "menu:home"
-            }]
-          ]
-        }
-      });
-
-    } else if (data === "menu:search") {
-      await editMessage(env, chatId, messageId, {
-        text: en
-          ? "🔍 Search\n\nSearch feature will be available soon."
-          : "🔍 Pencarian\n\nFitur pencarian akan segera tersedia.",
-        reply_markup: {
-          inline_keyboard: [[{
-            text: en ? "⬅️ Back" : "⬅️ Kembali",
-            callback_data: "menu:home"
-          }]]
-        }
-      });
-
-    } else if (data === "menu:favorites") {
-      await editMessage(env, chatId, messageId, {
-        text: en
-          ? "❤️ Your favorite titles will appear here."
-          : "❤️ Daftar film favoritmu akan muncul di sini.",
-        reply_markup: {
-          inline_keyboard: [[{
-            text: en ? "⬅️ Back" : "⬅️ Kembali",
-            callback_data: "menu:home"
-          }]]
-        }
-      });
-    }
-
-    return new Response("OK");
-  }
-
-  return new Response("OK");
-}
-
-// ========================================
-// MAIN WORKER
-// ========================================
-
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (url.pathname === "/") {
-      return new Response("Movies Bot is running!");
-    }
-
-    if (url.pathname === "/setup-webhook") {
-      if (request.method !== "GET") {
-        return new Response("Method not allowed", { status: 405 });
-      }
-
-      const key = url.searchParams.get("key");
-
-      if (!key || key !== env.WEBHOOK_SETUP_SECRET) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-
-      const response = await fetch(
-        `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/setWebhook`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url: `${url.origin}/webhook`,
-            secret_token: env.TELEGRAM_WEBHOOK_SECRET,
-            allowed_updates: ["message", "callback_query"]
-          })
-        }
-      );
-
-      return Response.json(await response.json());
-    }
-
-    if (
-      url.pathname === "/admin" ||
-      url.pathname === "/admin/import-inception"
-    ) {
-      if (request.method === "GET") {
-        return new Response(adminTestPage(), {
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-store"
-          }
-        });
-      }
-
-      if (request.method === "POST") {
-        const adminSecret = request.headers.get("x-admin-secret");
-
-        if (
-          !adminSecret ||
-          adminSecret !== env.WEBHOOK_SETUP_SECRET
-        ) {
-          return Response.json(
-            { success: false, error: "Unauthorized" },
-            { status: 401 }
-          );
-        }
-
-        try {
-          const result = await importInception(env);
-
-          return Response.json(result, {
-            headers: { "Cache-Control": "no-store" }
-          });
-        } catch (error) {
-          console.error("Inception import:", error);
-
-          return Response.json({
-            success: false,
-            error: error.message || "Import failed"
-          }, { status: 500 });
-        }
-      }
-
-      return new Response("Method not allowed", { status: 405 });
-    }
-
-    
-if (url.pathname === "/admin/fix-west-titles") {
-  if (request.method !== "POST") {
-    return new Response("Method not allowed", { status: 405 });
-  }
-
-  const adminSecret = request.headers.get("x-admin-secret");
-
-  if (!adminSecret || adminSecret !== env.WEBHOOK_SETUP_SECRET) {
-    return Response.json(
-      { success: false, error: "Unauthorized" },
-      { status: 401 }
-    );
-  }
-
-  try {
-    const result = await fixWestFilmTitles(env);
-
-    return Response.json(result, {
-      headers: { "Cache-Control": "no-store" }
-    });
-  } catch (error) {
-    console.error("Fix West Film Titles:", error);
-
-    return Response.json({
-      success: false,
-      error: error.message || "Fix failed"
-    }, { status: 500 });
-  }
-}
-    
-    if (url.pathname === "/admin/bulk-west") {
-      if (request.method !== "POST") {
-        return new Response("Method not allowed", { status: 405 });
-      }
-
-      const adminSecret = request.headers.get("x-admin-secret");
-
-      if (
-        !adminSecret ||
-        adminSecret !== env.WEBHOOK_SETUP_SECRET
-      ) {
-        return Response.json(
-          { success: false, error: "Unauthorized" },
-          { status: 401 }
-        );
-      }
+      const startedAt = new Date().toISOString();
 
       try {
-        const body = await request.json();
-        const result = await bulkImportWestFilm(
-          env,
-          body.offset || 0
-        );
+        const result = await runMetadataSync(env);
 
-        return Response.json(result, {
-          headers: { "Cache-Control": "no-store" }
+        await recordSyncLog(env, {
+          ...result,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          status: "completed",
+          details: result
         });
+
       } catch (error) {
-        console.error("Bulk import:", error);
+        await recordSyncLog(env, {
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          status: "failed",
+          details: { error: error.message }
+        });
 
-        return Response.json({
-          success: false,
-          error: error.message || "Bulk import failed"
-        }, { status: 500 });
+      } finally {
+        const nextSyncAt = new Date(
+          Date.now() + settings.intervalHours * 3600000
+        ).toISOString();
+
+        await env.DB.prepare(`
+          UPDATE auto_sync_settings
+          SET next_sync_at = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = 1
+        `).bind(nextSyncAt).run();
       }
-    }
-
-    if (url.pathname === "/webhook") {
-      if (request.method !== "POST") {
-        return new Response("Method not allowed", { status: 405 });
-      }
-
-      try {
-        return await handleUpdate(request, env);
-      } catch (error) {
-        console.error("Webhook error:", error);
-        return new Response("Internal server error", { status: 500 });
-      }
-    }
-
-    return new Response("Not found", { status: 404 });
+    })());
   }
 };
-    
