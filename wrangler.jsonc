@@ -10,5 +10,8 @@
       "database_name": "movies-lounge-db",
       "database_id": "93fdf646-c56d-42d6-b814-65e131d9ae0f"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["0 * * * *"]
+  }
 }
